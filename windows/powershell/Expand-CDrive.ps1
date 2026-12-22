@@ -10,7 +10,8 @@ Before Rebuild, test on a clone and verify a separate restorable disk image.
 Retain backup. No automatic rollback. On interruption do not rerun Rebuild.
 Use layout.csv and the separate disk image for disaster recovery. Data folders
 P4-P7 correspond to the old partitions. P7 is E:. Volume IDs change.
-System Volume Information (including restore points) is excluded.
+Root System Volume Information and $RECYCLE.BIN are excluded.
+Restore any wanted Recycle Bin files before backup.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param([ValidateSet('Plan','Backup','Rebuild')][string]$Mode='Plan')
@@ -40,28 +41,30 @@ function Original($i) {
     Require ($cur.Guid -eq $old.Guid -and $cur.Offset -eq $old.Offset -and $cur.Size -eq $old.Size -and $cur.GptType -eq $old.GptType -and !$cur.IsBoot -and !$cur.IsSystem) "Partition $i changed."
     $cur
 }
+$excludedRoots = @('System Volume Information', '$RECYCLE.BIN')
 function CopyTree($src,$dst) {
-    & "$env:SystemRoot\System32\robocopy.exe" $src $dst /E /COPYALL /DCOPY:DAT /B /XJ /R:1 /W:2 /XD (Join-Path $src 'System Volume Information') /NP /NFL /NDL /LOG+:"$job\copy.log"
+    $skip = foreach ($name in $excludedRoots) { Join-Path $src $name }
+    & "$env:SystemRoot\System32\robocopy.exe" $src $dst /E /COPYALL /DCOPY:DAT /B /XJ /R:1 /W:2 /XD @skip /NP /NFL /NDL /LOG+:"$job\copy.log"
     Require ($LASTEXITCODE -in 0,1) "Unexpected robocopy result $LASTEXITCODE. Inspect copy.log."
 }
 # Reject ambiguous paths, unreadable items and file types that cannot be validated.
 function Inventory($root,$rel='') {
     $dir=if ($rel) { Join-Path $root $rel } else { $root }
     foreach ($item in (Get-ChildItem -LiteralPath $dir -Force)) {
-        if (!$rel -and $item.Name -eq 'System Volume Information') { continue }
+        if (!$rel -and $item.Name -in $excludedRoots) { continue }
         $path=if ($rel) { "$rel\$($item.Name)" } else { $item.Name }
         Require (!( $item.Attributes -band [IO.FileAttributes]'ReparsePoint,Encrypted,Offline,SparseFile')) "Unsupported item $path"
         if ($item.PSIsContainer) {
             "D|$path"
             Inventory $root $path
         } else {
-            $streams=@(Get-Item -LiteralPath $item.FullName -Stream *)
+            $streams=@(Get-Item -LiteralPath $item.FullName -Force -Stream *)
             Require ($streams.Stream -contains ':$DATA') "Missing data stream $path"
             foreach ($stream in $streams) {
                 $file=$item.FullName
                 if ($stream.Stream -ne ':$DATA') {
                     Require ($stream.Length -le 16MB) "Large named stream $path"
-                    $bytes=[byte[]]@(Get-Content -LiteralPath $file -Stream $stream.Stream -Encoding Byte -ReadCount 1)
+                    $bytes=[byte[]]@(Get-Content -LiteralPath $file -Force -Stream $stream.Stream -Encoding Byte -ReadCount 1)
                     Require ($bytes.Length -eq $stream.Length) "Incomplete stream $path"
                     $h=[IO.MemoryStream]::new($bytes)
                 } else { $h=[IO.File]::OpenRead($file) }
@@ -223,7 +226,8 @@ try {
     CheckRE
     Write-Host "Verified C:, E: contents and WinRE location. Retain $job."
 } catch {
-    Write-Warning "Stop. Do not repeat the rebuild. Inspect $job and layout.csv. Use the independent disk image if needed."
+    if (!$started) { Write-Warning "Backup or preflight stopped before partition deletion. Do not use this incomplete run for recovery. Check $job." }
+    else { Write-Warning "Stop. Do not repeat the rebuild. Inspect $job and layout.csv. Use the independent disk image if needed." }
     throw
 } finally {
     if ($locked) {
@@ -235,4 +239,3 @@ try {
     if ((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Warning "Check remaining mount $mount" }
     else { [IO.Directory]::Delete($mount) }
 }
-
