@@ -1,17 +1,16 @@
 #requires -Version 5.1
 #requires -RunAsAdministrator
 <#
-Windows PowerShell 5.1, 64-bit. Run from C: with all apps closed.
-.\Expand-CDrive.ps1                 # read-only plan
-.\Expand-CDrive.ps1 -Mode Backup    # copy and verify, no deletion
-.\Expand-CDrive.ps1 -Mode Rebuild   # new backup, verify, prompt, rebuild
-Only for basic NTFS data, no apps, services, EFS, links or mounted folders.
-Before Rebuild, test on a clone and verify a separate restorable disk image.
-Retain backup. No automatic rollback. On interruption do not rerun Rebuild.
-Use layout.csv and the separate disk image for disaster recovery. Data folders
-P4-P7 correspond to the old partitions. P7 is E:. Volume IDs change.
-Root System Volume Information and $RECYCLE.BIN are excluded.
-Restore any wanted Recycle Bin files before backup.
+Windows PowerShell 5.1 x64. Run from C: after closing Steam.
+.\Expand-CDrive.ps1 -Mode Plan       # read only, also the default
+.\Expand-CDrive.ps1 -Mode Backup     # ONLY recovery P4-P6, never E:
+.\Expand-CDrive.ps1 -Mode Rebuild    # fresh recovery backup then typed confirmation
+Single supported GPT layout: EFI/MSR/C:/WinRE/Recovery/Recovery/E:.
+Rebuild permanently deletes E: and all three recovery partitions. No game
+files, saves, mods, screenshots or other E: data will be copied or restored.
+Save them separately. Check the recovery copies for OEM content. Keep an
+independent tested full disk image and boot media. No automatic rollback.
+Test on a clone first. Never retry after a partial rebuild.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param([ValidateSet('Plan','Backup','Rebuild')][string]$Mode='Plan')
@@ -97,10 +96,16 @@ foreach ($i in 4..7) {
     $p=$parts[$i-1]
     Require ($p.Guid -and !$p.IsReadOnly -and !$p.IsSystem -and !$p.IsBoot -and !($p.AccessPaths -match '^[A-Z]:\\.+')) "Unsupported P$i"
     if ($i -lt 7) { Require ($p.GptType -eq $re -and $p.Size -lt 2GB -and $p.DriveLetter -notmatch '[A-Z]') "Unexpected recovery P$i" }
-    $end=[long]([math]::Ceiling($end/1MB)*1MB)+$p.Size
-    $need+=$p.Size
+    
+    if ($i -lt 7) { $need+=$p.Size }
 }
-Require ($end+1MB -lt $disk.Size) 'Insufficient capacity.'
+Require ($parts[0].GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -and $parts[1].GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}') 'Unexpected EFI/MSR.'
+$reStart=[long]([math]::Ceiling($end/1MB)*1MB)
+$dataStart=$reStart+2GB
+$dataSize=[long]([math]::Floor(($disk.Size-$dataStart-1MB)/1MB)*1MB)
+Require ($dataSize -ge $e.Size -and (Get-Volume -DriveLetter C).SizeRemaining -gt 3GB) 'Insufficient capacity.'
+Require (Test-Path -LiteralPath 'E:\SteamLibrary\steamapps' -PathType Container) 'Expected Steam library missing.'
+Require (!(Get-CimInstance Win32_Service | Where-Object PathName -match '^"?E:\\')) 'Service installed on E:.'
 CheckRE
 foreach ($l in 'C','E') {
     $v=Get-Volume -DriveLetter $l
@@ -120,8 +125,11 @@ foreach ($dest in (Get-Volume | Sort-Object SizeRemaining -Descending)) {
 }
 Require ($letter -and $letter -eq $dest.DriveLetter) "Need a separate fixed NTFS disk with $([math]::Ceiling($need/1GB)) GiB free."
 $job="$($letter):\BRS-$(New-Guid)"
-Write-Host "Disk $n -> backup on disk $($other.Number) at $job. Rebuild would replace P4-P7, grow C: to 408 GiB and restore E: at original size."
-if ($Mode -eq 'Plan' -or !$PSCmdlet.ShouldProcess($job,$Mode)) { return }
+Write-Host "Disk $n ($($disk.FriendlyName)), E: $((Get-Volume -DriveLetter E).FileSystemLabel), GUID $($e.Guid)"
+Write-Host "Recovery-only backup on disk $($other.Number): $job"
+Write-Warning "Rebuild ERASES E: and P4-P6. C: 408 GiB, WinRE 2 GiB, empty E: SteamLibrary $([math]::Round($dataSize/1GB,2)) GiB."
+Get-ChildItem -LiteralPath 'E:\' -Force | Select-Object Name,Attributes | Format-Table | Out-Host
+if ($Mode -eq 'Plan' -or !$PSCmdlet.ShouldProcess("Disk $n, recovery backup $job",$Mode)) { return }
 CheckDisk
 New-Item -ItemType Directory -Path $job | Out-Null
 & "$env:SystemRoot\System32\icacls.exe" $job /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
@@ -144,98 +152,88 @@ function SaveTree($root,$i) {
     $folder="$job\P$i"
     New-Item -ItemType Directory -Path $folder | Out-Null
     $lines=@(Inventory $root | Sort-Object -CaseSensitive)
-    Require ($i -ne 7 -or ($lines -match '^F\|')) 'No E: files found.'
     [IO.File]::WriteAllLines("$job\P$i.sha256",[string[]]$lines,[Text.Encoding]::UTF8)
     CopyTree $root $folder
     Verify $folder $i
     Verify $root $i
 }
-$locked=$false
-$disabled=$false
+function NewChecked($number,$start,$bytes,$label,$drive) {
+    CheckDisk
+    $p=New-Partition -DiskNumber $n -Offset $start -Size $bytes -GptType $basic -DriveLetter $drive
+    Require ($p.Guid -and $p.Guid -notin $parts.Guid -and $p.PartitionNumber -eq $number -and $p.Offset -eq $start -and $p.Size -eq $bytes -and (Get-Partition -DriveLetter $drive).Guid -eq $p.Guid) 'Unexpected new partition. Refusing format.'
+    $p | Format-Volume -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false | Out-Null
+    $v=Get-Volume -DriveLetter $drive
+    Require ($v.FileSystem -eq 'NTFS' -and $v.FileSystemLabel -eq $label -and $v.HealthStatus -eq 'Healthy') 'Format check failed.'
+    $p
+}
 $started=$false
+$disabled=$false
 try {
-    $null=Original 7
-    $e | Set-Partition -IsReadOnly $true
-    $locked=$true
-    Require ((Original 7).IsReadOnly) 'Cannot protect E: against writes.'
-    SaveTree 'E:\' 7
     foreach ($i in 4..6) {
         WithMount (Original $i) { SaveTree $mount $i }
     }
     $wim="$job\P4\Recovery\WindowsRE\Winre.wim"
-    Require (Test-Path -LiteralPath $wim -PathType Leaf) 'No saved WinRE image.'
-    Write-Host "Backup verified: $job"
+    Require (Test-Path -LiteralPath $wim -PathType Leaf) 'Missing saved WinRE image.'
+    $hash=(Get-FileHash -LiteralPath $wim -Algorithm SHA256).Hash
+    Require ($hash.Length -eq 64 -and (Get-Item -LiteralPath $wim -Force).Length -lt 1600MB) 'Check WinRE size and hash.'
+    & "$env:SystemRoot\System32\dism.exe" /English /Get-ImageInfo "/ImageFile:$wim" /Index:1
+    Require ($LASTEXITCODE -eq 0) 'Cannot inspect WinRE image.'
+    Write-Host "Recovery backup verified: $job. E: was NOT backed up."
     if ($Mode -eq 'Backup') { return }
-    Write-Warning "P4 through P7 on disk $n will be deleted and recreated. Verify independent full-disk recovery first."
-    if ((Read-Host "Type REBUILD $n to continue") -cne "REBUILD $n") { return }
+    Require (!(Get-Process -Name steam,steamwebhelper -ErrorAction SilentlyContinue)) 'Exit Steam completely.'
+    $tempLetter=90..82 | ForEach-Object { [char]$_ } | Where-Object { !(Get-PSDrive -Name "$_" -ErrorAction SilentlyContinue) } | Select-Object -First 1
+    Require ($tempLetter -match '[R-Z]') 'No free temporary drive letter.'
+    Write-Warning "Disk $n will lose ALL files on E: and all three old recovery partitions. Verify separate disk image, local saves and recovery contents."
+    $phrase="ERASE E ON DISK $n"
+    if ((Read-Host "Type $phrase to confirm the backups and permanent deletion") -cne $phrase) { return }
     CheckRE
-    foreach ($i in 4..7) {
-        $null=Original $i
-        Verify "$job\P$i" $i
-    }
-    Require ((Original 7).IsReadOnly) 'E: protection lost.'
-    Verify 'E:\' 7
+    foreach ($i in 4..6) { Verify "$job\P$i" $i }
+    Require ((Original 7).DriveLetter -eq 'E' -and (Get-Partition -DriveLetter E).Guid -eq $e.Guid) 'E: changed.'
     Agent /disable
     $disabled=$true
-    Require ((Get-FileHash -LiteralPath "$env:windir\System32\Recovery\Winre.wim").Hash -eq (Get-FileHash -LiteralPath $wim).Hash) 'WinRE image changed.'
-    Require ((Original 7).IsReadOnly) "E: protection changed."
-    (Original 7) | Set-Partition -IsReadOnly $false
-    $locked=$false
+    $local="$env:SystemRoot\System32\Recovery\Winre.wim"
+    Require ((Get-FileHash -LiteralPath $local).Hash -eq $hash -and (Get-FileHash -LiteralPath $wim).Hash -eq $hash) 'WinRE safety copy mismatch.'
+    foreach ($i in 4..7) { $null=Original $i }
     $started=$true
     foreach ($i in 7..4) {
         Original $i | Remove-Partition -Confirm:$false
     }
+    Update-HostStorageCache
     CheckDisk
-    Require ((Get-PartitionSupportedSize -DriveLetter C).SizeMax -ge $target) 'Insufficient contiguous space.'
+    Require ((Get-PartitionSupportedSize -DriveLetter C).SizeMax -ge $target) 'C: cannot expand.'
     Resize-Partition -DriveLetter C -Size $target -Confirm:$false
     Require ((Get-Partition -DriveLetter C).Size -eq $target) 'C: size mismatch.'
-    $offset=$c.Offset+$target
-    $fresh=@{}
-    foreach ($i in 4..7) {
-        CheckDisk
-        $offset=[long]([math]::Ceiling($offset/1MB)*1MB)
-        $size=$parts[$i-1].Size
-        $new=New-Partition -DiskNumber $n -Offset $offset -Size $size -GptType $basic
-        Require ($new.PartitionNumber -eq $i -and $new.Offset -eq $offset -and $new.Size -eq $size -and $new.Guid -and $new.Guid -notin $parts.Guid) 'Unexpected new partition.'
-        $label=if ($i -eq 7) { if ($v.FileSystemLabel) { $v.FileSystemLabel } else { "Data" } } else { 'Windows RE tools' }
-        $new | Format-Volume -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false | Out-Null
-        $fresh[$i]=Get-Partition -DiskNumber $n -PartitionNumber $i
-        $offset+=$size
-    }
-    if ($fresh[7].DriveLetter -ne 'E') { $fresh[7] | Set-Partition -NewDriveLetter E }
-    Require ((Get-Partition -DriveLetter E).Guid -eq $fresh[7].Guid) 'E: assignment failed.'
-    CopyTree "$job\P7" 'E:\'
-    Verify 'E:\' 7
-    foreach ($i in 6..4) {
-        WithMount $fresh[$i] {
-            CopyTree "$job\P$i" $mount
-            Verify $mount $i
-            if ($i -eq 4) { Agent /setreimage /path "$mount\Recovery\WindowsRE" }
-        }
-        CheckDisk
-        Require ((Get-Partition -DiskNumber $n -PartitionNumber $i).Guid -eq $fresh[$i].Guid) 'Partition identity changed.'
-        @("select disk $n","select partition $i","set id=$re override",'gpt attributes=0x8000000000000001','exit') | Set-Content "$job\re.txt" -Encoding ASCII
-        & "$env:SystemRoot\System32\diskpart.exe" /s "$job\re.txt"
-        Require ($LASTEXITCODE -eq 0) 'Recovery flags failed.'
-        Update-HostStorageCache
-        $r=Get-Partition -DiskNumber $n -PartitionNumber $i
-        Require ($r.GptType -eq $re -and $r.NoDefaultDriveLetter) 'Recovery type mismatch.'
-    }
+    $new=NewChecked 4 $reStart 2GB 'Windows RE tools' $tempLetter
+    $root="$($tempLetter):\"
+    $folder=Join-Path $root 'Recovery\WindowsRE'
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $copy=Join-Path $folder 'Winre.wim'
+    Copy-Item -LiteralPath $wim -Destination $copy -Force
+    Require ((Get-FileHash -LiteralPath $copy).Hash -eq $hash) 'WinRE copy mismatch.'
+    Agent /setreimage /path $folder
+    $new | Remove-PartitionAccessPath -AccessPath $root
+    CheckDisk
+    Require ((Get-Partition -DiskNumber $n -PartitionNumber 4).Guid -eq $new.Guid) 'New recovery partition changed.'
+    $dp="$env:SystemRoot\Temp\BRS-$(New-Guid).txt"
+    @("select disk $n",'select partition 4',"set id=$re override",'gpt attributes=0x8000000000000001','exit') | Set-Content -LiteralPath $dp -Encoding ASCII
+    & "$env:SystemRoot\System32\diskpart.exe" /s $dp
+    Require ($LASTEXITCODE -eq 0) 'Recovery flags failed.'
+    Update-HostStorageCache
+    $r=Get-Partition -DiskNumber $n -PartitionNumber 4
+    Require ($r.Guid -eq $new.Guid -and $r.GptType -eq $re -and $r.NoDefaultDriveLetter) 'Recovery partition validation failed.'
     Agent /enable
-    $disabled=$false
     CheckRE
-    Write-Host "Verified C:, E: contents and WinRE location. Retain $job."
+    $disabled=$false
+    $steam=NewChecked 5 $dataStart $dataSize 'SteamLibrary' 'E'
+    CheckRE
+    Require ((Get-Partition -DriveLetter E).Guid -eq $steam.Guid -and (Get-Partition -DriveLetter C).Size -eq 408GB) 'Final layout mismatch.'
+    Write-Host "C: 408 GiB. WinRE registered on P4. E: empty NTFS SteamLibrary. Keep $job."
 } catch {
-    if (!$started) { Write-Warning "Backup or preflight stopped before partition deletion. Do not use this incomplete run for recovery. Check $job." }
-    else { Write-Warning "Stop. Do not repeat the rebuild. Inspect $job and layout.csv. Use the independent disk image if needed." }
+    if ($started) { Write-Warning "Partial rebuild possible. Do not rerun. Inspect Disk Management and reagentc /info. Recovery copies: $job" }
+    else { Write-Warning "Stopped before deleting partitions. Inspect $job." }
     throw
 } finally {
-    if ($locked) {
-        $orig=Get-Partition -DriveLetter E
-        if ($orig.Guid -eq $e.Guid) { $orig | Set-Partition -IsReadOnly $false }
-    }
     if ($disabled -and !$started) { Agent /enable }
-    if ($disabled -and $started) { Write-Warning 'Check reagentc /info. WinRE may remain disabled.' }
-    if ((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Warning "Check remaining mount $mount" }
-    else { [IO.Directory]::Delete($mount) }
+    if ($disabled -and $started) { Write-Warning 'WinRE may be disabled.' }
+    if (!((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { [IO.Directory]::Delete($mount) }
 }
