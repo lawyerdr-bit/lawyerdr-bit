@@ -102,8 +102,14 @@ foreach ($i in 4..7) {
 Require ($parts[0].GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -and $parts[1].GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}') 'Unexpected EFI/MSR.'
 $reStart=[long]([math]::Ceiling($end/1MB)*1MB)
 $dataStart=$reStart+2GB
-$dataSize=[long]([math]::Floor(($disk.Size-$dataStart-1MB)/1MB)*1MB)
-Require ($dataSize -ge $e.Size -and (Get-Volume -DriveLetter C).SizeRemaining -gt 3GB) 'Insufficient capacity.'
+# E: is recreated empty. Reserve 1 MiB for the end of the GPT disk.
+$available = [long]$disk.Size - [long]$dataStart - 1MB
+$dataSize = [long]([math]::Floor($available / 1MB) * 1MB)
+$freeC = [long](Get-Volume -DriveLetter C).SizeRemaining
+Write-Host ("C: free {0:N0} MiB. Planned C: 408 GiB, WinRE 2 GiB, new E: {1:N2} GiB (old E: {2:N2} GiB)." -f ($freeC/1MB),($dataSize/1GB),($e.Size/1GB))
+Require ($dataSize -ge 1GB) ("Disk {0} cannot fit C: 408 GiB, WinRE 2 GiB and a usable E:. Space left for E: {1:N0} MiB. Script minimum 1024 MiB." -f $n,($dataSize/1MB))
+# Only Rebuild stages the recovery image on C:. Plan and Backup use a separate disk for recovery files.
+if ($freeC -le 3GB) { Write-Warning 'Low C: space. Rebuild checks the actual WinRE image size before disabling recovery.' }
 Require (Test-Path -LiteralPath 'E:\SteamLibrary\steamapps' -PathType Container) 'Expected Steam library missing.'
 Require (!(Get-CimInstance Win32_Service | Where-Object PathName -match '^"?E:\\')) 'Service installed on E:.'
 CheckRE
@@ -189,6 +195,10 @@ try {
     CheckRE
     foreach ($i in 4..6) { Verify "$job\P$i" $i }
     Require ((Original 7).DriveLetter -eq 'E' -and (Get-Partition -DriveLetter E).Guid -eq $e.Guid) 'E: changed.'
+    # Recheck immediately before staging WinRE. Allow 512 MiB extra for working files.
+    $stageBytes = [long](Get-Item -LiteralPath $wim -Force).Length + 512MB
+    $freeC = [long](Get-Volume -DriveLetter C).SizeRemaining
+    Require ($freeC -ge $stageBytes) ("Rebuild stopped before disabling WinRE. C: has {0} MiB free. Free at least {1} additional MiB for the recovery image and working files." -f ([math]::Floor($freeC/1MB)),([math]::Ceiling(($stageBytes-$freeC)/1MB)))
     Agent /disable
     $disabled=$true
     $local="$env:SystemRoot\System32\Recovery\Winre.wim"
